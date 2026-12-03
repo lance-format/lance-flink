@@ -27,6 +27,7 @@ import org.apache.flink.runtime.state.FunctionSnapshotContext;
 import org.apache.flink.streaming.api.checkpoint.CheckpointedFunction;
 import org.apache.flink.streaming.api.functions.sink.RichSinkFunction;
 import org.apache.flink.table.data.RowData;
+import org.apache.flink.table.runtime.typeutils.RowDataSerializer;
 import org.apache.flink.table.types.logical.RowType;
 
 import org.lance.Dataset;
@@ -80,6 +81,7 @@ public class LanceSink extends RichSinkFunction<RowData> implements Checkpointed
     private transient BufferAllocator allocator;
     private transient Dataset dataset;
     private transient RowDataConverter converter;
+    private transient RowDataSerializer rowSerializer;
     private transient Schema arrowSchema;
     private transient List<RowData> buffer;
     private transient long totalWrittenRows;
@@ -110,6 +112,7 @@ public class LanceSink extends RichSinkFunction<RowData> implements Checkpointed
         
         // Initialize converter and Schema
         this.converter = new RowDataConverter(rowType);
+        this.rowSerializer = new RowDataSerializer(rowType);
         this.arrowSchema = LanceTypeConverter.toArrowSchema(rowType);
         
         // Check if dataset exists
@@ -133,7 +136,8 @@ public class LanceSink extends RichSinkFunction<RowData> implements Checkpointed
 
     @Override
     public void invoke(RowData value, Context context) throws Exception {
-        buffer.add(value);
+        // Flink may reuse the input row after invoke returns.
+        buffer.add(rowSerializer.copy(value));
         
         // When buffer reaches batch size, execute write
         if (buffer.size() >= options.getWriteBatchSize()) {

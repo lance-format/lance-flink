@@ -29,6 +29,7 @@ import org.apache.flink.streaming.api.functions.sink.RichSinkFunction;
 import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.data.StringData;
+import org.apache.flink.table.runtime.typeutils.RowDataSerializer;
 import org.apache.flink.table.types.logical.BigIntType;
 import org.apache.flink.table.types.logical.BooleanType;
 import org.apache.flink.table.types.logical.DoubleType;
@@ -61,6 +62,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -95,7 +97,10 @@ public class LanceUpsertSink extends RichSinkFunction<RowData> implements Checkp
     private transient BufferAllocator allocator;
     private transient Dataset dataset;
     private transient RowDataConverter converter;
+    private transient RowDataSerializer rowSerializer;
+    private transient RowDataSerializer keySerializer;
     private transient Schema arrowSchema;
+    // A null value records a delete for the owned primary key.
     private transient Map<RowData, RowData> buffer;
     private transient long totalWrittenRows;
 
@@ -116,6 +121,9 @@ public class LanceUpsertSink extends RichSinkFunction<RowData> implements Checkp
         this.buffer = new LinkedHashMap<>();
         this.totalWrittenRows = 0;
         this.converter = new RowDataConverter(rowType);
+        this.rowSerializer = new RowDataSerializer(rowType);
+        this.keySerializer = new RowDataSerializer(
+                Arrays.stream(keyIndices).mapToObj(rowType::getTypeAt).toArray(LogicalType[]::new));
         this.arrowSchema = LanceTypeConverter.toArrowSchema(rowType);
 
         String datasetPath = options.getPath();
@@ -145,10 +153,13 @@ public class LanceUpsertSink extends RichSinkFunction<RowData> implements Checkp
         switch (kind) {
             case INSERT:
             case UPDATE_AFTER:
-                buffer.put(extractKey(value), value);
+                // Derive the key from the owned copy so mutable key fields stay stable too.
+                RowData copy = rowSerializer.copy(value);
+                buffer.put(extractKey(copy), copy);
                 break;
             case DELETE:
-                buffer.put(extractKey(value), value);
+                // The input only needs the key fields at their original column positions.
+                buffer.put(keySerializer.copy(extractKey(value)), null);
                 break;
             case UPDATE_BEFORE:
                 // upsert has no use for the old value
@@ -167,12 +178,12 @@ public class LanceUpsertSink extends RichSinkFunction<RowData> implements Checkp
         }
 
         List<RowData> upserts = new ArrayList<>();
-        List<RowData> deletes = new ArrayList<>();
-        for (RowData row : buffer.values()) {
-            if (row.getRowKind() == RowKind.DELETE) {
-                deletes.add(row);
+        List<RowData> deleteKeys = new ArrayList<>();
+        for (Map.Entry<RowData, RowData> entry : buffer.entrySet()) {
+            if (entry.getValue() == null) {
+                deleteKeys.add(entry.getKey());
             } else {
-                upserts.add(row);
+                upserts.add(entry.getValue());
             }
         }
 
@@ -189,10 +200,10 @@ public class LanceUpsertSink extends RichSinkFunction<RowData> implements Checkp
             if (!upserts.isEmpty()) {
                 mergeInsertRows(upserts);
             }
-            if (!deletes.isEmpty()) {
-                deleteRows(deletes);
+            if (!deleteKeys.isEmpty()) {
+                deleteRows(deleteKeys);
             }
-            totalWrittenRows += upserts.size() + deletes.size();
+            totalWrittenRows += upserts.size() + deleteKeys.size();
         }
 
         buffer.clear();
@@ -256,8 +267,8 @@ public class LanceUpsertSink extends RichSinkFunction<RowData> implements Checkp
     /**
      * Delete rows by an OR-of-AND predicate over the primary-key columns.
      */
-    private void deleteRows(List<RowData> rows) {
-        String predicate = buildDeletePredicate(rows);
+    private void deleteRows(List<RowData> keys) {
+        String predicate = buildDeletePredicate(keys);
         LOG.debug("Deleting rows with predicate: {}", predicate);
         dataset.delete(predicate);
     }
@@ -265,14 +276,15 @@ public class LanceUpsertSink extends RichSinkFunction<RowData> implements Checkp
     /**
      * Build a SQL predicate of the form {@code (k1 = v1 AND k2 = v2) OR (...)}.
      */
-    private String buildDeletePredicate(List<RowData> rows) {
+    private String buildDeletePredicate(List<RowData> keys) {
         List<String> ors = new ArrayList<>();
-        for (RowData row : rows) {
+        for (RowData key : keys) {
             List<String> ands = new ArrayList<>();
-            for (int keyIndex : keyIndices) {
+            for (int i = 0; i < keyIndices.length; i++) {
+                int keyIndex = keyIndices[i];
                 String column = rowType.getFieldNames().get(keyIndex);
                 LogicalType type = rowType.getTypeAt(keyIndex);
-                Object value = RowDataFieldAccessor.readField(row, keyIndex, type);
+                Object value = RowDataFieldAccessor.readField(key, i, type);
                 ands.add(column + " = " + formatSqlValue(value, type));
             }
             ors.add("(" + String.join(" AND ", ands) + ")");
