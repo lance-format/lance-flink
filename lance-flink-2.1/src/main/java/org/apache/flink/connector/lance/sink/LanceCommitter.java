@@ -20,6 +20,7 @@ package org.apache.flink.connector.lance.sink;
 
 import org.apache.flink.api.connector.sink2.Committer;
 import org.apache.flink.connector.lance.config.LanceOptions;
+import org.apache.flink.connector.lance.util.LanceOpener;
 
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
@@ -53,7 +54,7 @@ import java.util.Optional;
  *   <li>the writer no longer performs any physical directory cleanup ({@code Dataset.drop})
  *       and only materializes fragments;
  *   <li>the committer decides Overwrite-vs-Append from the target dataset's manifest via
- *       {@link Dataset#open(String)}, and tags every commit it makes with the {@code flink.job-id}
+ *       {@link LanceOpener#openForWrite}, and tags every commit it makes with the {@code flink.job-id}
  *       transaction property. In OVERWRITE mode: dataset absent → {@link Overwrite} + schema to
  *       create the table; dataset present but its latest version was not committed by this job →
  *       {@link Overwrite} to replace it; dataset present and its latest version was committed by
@@ -61,9 +62,8 @@ import java.util.Optional;
  *       replaced the dataset).
  * </ul>
  *
- * <p>Because the committer is serial and sees all subtasks' committables, moving the decision here
- * removes the race where a late-starting subtask 0 deleted {@code .lance} files that a peer subtask
- * had already materialized.
+ * <p>Writers leave existing files in place so a late-starting subtask cannot delete files
+ * that a peer has already materialized.
  *
  * <p>Decision flow (per datasetPath):
  * <ol>
@@ -116,7 +116,7 @@ public class LanceCommitter implements Committer<LanceCommittable> {
 
     /**
      * Transaction property recording the Flink job that committed a version. In overwrite mode it
-     * lets the serial committer distinguish "this job has already committed (append)" from "the
+     * lets the committer distinguish "this job has already committed (append)" from "the
      * dataset still holds an older job's result (overwrite)", which is what makes the replacement
      * happen once per job.
      */
@@ -164,16 +164,10 @@ public class LanceCommitter implements Committer<LanceCommittable> {
      */
     private void commitBucket(PathBucket bucket) {
         String path = bucket.datasetPath;
-        try {
-            boolean datasetExists = datasetExists(path);
-            boolean overwrite = shouldOverwrite(bucket, datasetExists);
-            // Every commit made under OVERWRITE mode is tagged with the job id, including the
-            // appends that follow the single replacement. Otherwise the next commit would read an
-            // untagged latest version, conclude "this job has not replaced the dataset yet" and
-            // overwrite again, discarding everything committed by earlier checkpoints.
-            Map<String, String> props =
-                    jobId != null ? Collections.singletonMap(JOB_ID_PROPERTY, jobId) : null;
-
+        // Base the overwrite decision and the transaction on the same snapshot.
+        try (Dataset current = openDataset(path)) {
+            boolean overwrite = shouldOverwrite(bucket, current);
+            Operation op;
             if (overwrite) {
                 // Create the table, or replace the previous (other job's) result: Overwrite + schema
                 if (bucket.schema == null) {
@@ -185,27 +179,20 @@ public class LanceCommitter implements Committer<LanceCommittable> {
                     signalFail(bucket, err);
                     return;
                 }
-                Operation op =
-                        Overwrite.builder()
-                                .fragments(bucket.allFragments())
-                                .schema(bucket.schema)
-                                .build();
-                executeTransaction(path, op, props);
-                LOG.info(
-                        "Lance commit: OVERWRITE path={}, fragments={}, jobTagged={}",
-                        path,
-                        bucket.allFragments().size(),
-                        jobId != null);
+                op = Overwrite.builder()
+                        .fragments(bucket.allFragments())
+                        .schema(bucket.schema)
+                        .build();
             } else {
-                // Already exists and (in overwrite mode) already replaced by this job: Append
-                Operation op = Append.builder().fragments(bucket.allFragments()).build();
-                executeTransaction(path, op, props);
-                LOG.info(
-                        "Lance commit: APPEND path={}, fragments={}, jobTagged={}",
-                        path,
-                        bucket.allFragments().size(),
-                        jobId != null);
+                op = Append.builder().fragments(bucket.allFragments()).build();
             }
+            executeTransaction(path, op, current == null ? 0 : current.version());
+            LOG.info(
+                    "Lance commit: {} path={}, fragments={}, jobTagged={}",
+                    overwrite ? "OVERWRITE" : "APPEND",
+                    path,
+                    bucket.allFragments().size(),
+                    jobId != null);
             // Whole bucket committed successfully: all requests succeed implicitly, so the runtime
             // will not replay them.
         } catch (Throwable t) {
@@ -224,14 +211,10 @@ public class LanceCommitter implements Committer<LanceCommittable> {
      * exist, or when its latest version was not committed by this job; once this job has replaced
      * it, later commits append so that rows from other subtasks and earlier checkpoints survive.
      */
-    private boolean shouldOverwrite(PathBucket bucket, boolean datasetExists) throws IOException {
-        if (bucket.writeMode != LanceOptions.WriteMode.OVERWRITE) {
-            return !datasetExists;
-        }
-        if (!datasetExists) {
-            return true;
-        }
-        return !latestVersionCommittedByThisJob(bucket.datasetPath);
+    private boolean shouldOverwrite(PathBucket bucket, Dataset current) throws IOException {
+        return current == null
+                || (bucket.writeMode == LanceOptions.WriteMode.OVERWRITE
+                        && !latestVersionCommittedByThisJob(current));
     }
 
     /**
@@ -246,65 +229,33 @@ public class LanceCommitter implements Committer<LanceCommittable> {
      *
      * <p>protected so unit tests can inject read failures.
      */
-    protected boolean latestVersionCommittedByThisJob(String path) throws IOException {
+    protected boolean latestVersionCommittedByThisJob(Dataset current) throws IOException {
         if (jobId == null) {
             return false;
         }
-        try (Dataset ds = Dataset.open(path, allocator)) {
-            Optional<Transaction> txn = ds.readTransaction();
-            if (txn.isPresent()) {
-                try (Transaction t = txn.get()) {
-                    Map<String, String> props = t.transactionProperties().orElse(null);
-                    return props != null && jobId.equals(props.get(JOB_ID_PROPERTY));
-                }
-            }
+        Optional<Transaction> txn = current.readTransaction();
+        if (txn.isEmpty()) {
             return false;
-        } catch (Exception e) {
-            throw new IOException(
-                    "Failed to read the latest version transaction properties of " + path, e);
+        }
+        try (Transaction t = txn.get()) {
+            Map<String, String> props = t.transactionProperties().orElse(null);
+            return props != null && jobId.equals(props.get(JOB_ID_PROPERTY));
         }
     }
 
-    /**
-     * Determines whether the target dataset already exists; absence is detected via
-     * the exception thrown by Lance.
-     *
-     * <p>protected so unit tests can inject stub behavior (R2 test point).
-     */
-    protected boolean datasetExists(String path) {
-        try (Dataset ignored = Dataset.open(path, allocator)) {
-            return true;
-        } catch (Throwable t) {
-            // The Lance Java API throws RuntimeException for both "manifest missing" and
-            // "path missing"; treat both as "does not exist" here. Real IO errors surface
-            // in the next commit step and take the retry path.
-            LOG.debug("Dataset.open({}) failed, treating as non-existent: {}", path, t.toString());
-            return false;
-        }
+    protected Dataset openDataset(String path) {
+        return LanceOpener.openForWrite(path, allocator);
     }
 
-    /**
-     * Executes a single Lance transaction.
-     *
-     * <p>protected so unit tests can inject simulated failures (R2 test point) —
-     * real conflicts are hard to reproduce without spinning up a Lance JNI handle.
-     */
-    protected void executeTransaction(String path, Operation op) throws IOException {
-        executeTransaction(path, op, null);
-    }
-
-    /**
-     * Executes a single Lance transaction, optionally tagging it with transaction properties.
-     *
-     * <p>protected so unit tests can inject simulated failures (R2 test point) — real conflicts
-     * are hard to reproduce without spinning up a Lance JNI handle.
-     */
-    protected void executeTransaction(String path, Operation op, Map<String, String> properties)
+    protected void executeTransaction(String path, Operation op, long readVersion)
             throws IOException {
         CommitBuilder builder = new CommitBuilder(path, allocator);
-        Transaction.Builder txnBuilder = new Transaction.Builder().operation(op);
-        if (properties != null && !properties.isEmpty()) {
-            txnBuilder.transactionProperties(properties);
+        Transaction.Builder txnBuilder = new Transaction.Builder()
+                .readVersion(readVersion)
+                .operation(op);
+        // Tag appends too, so the next checkpoint knows this job already replaced the table.
+        if (jobId != null) {
+            txnBuilder.transactionProperties(Collections.singletonMap(JOB_ID_PROPERTY, jobId));
         }
         try (Transaction txn = txnBuilder.build();
              Dataset ignored = builder.execute(txn)) {

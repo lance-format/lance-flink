@@ -25,6 +25,7 @@ import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.types.pojo.Schema;
+import org.lance.Dataset;
 import org.lance.FragmentMetadata;
 import org.lance.operation.Operation;
 import org.junit.jupiter.api.DisplayName;
@@ -119,8 +120,6 @@ class LanceCommitterRetryBehaviorTest {
 
     // ------------------------------------------------------------------------
     // R2 regression: inject-style tests over the committer's extension points
-    // ({@link LanceCommitter#datasetExists(String)} +
-    //  {@link LanceCommitter#executeTransaction(String, Operation)}).
     //
     // Before R2: round-2 review claimed four retry/fail scenarios but the
     // implementation never exercised {@code retryLater()} and never distinguished
@@ -281,18 +280,12 @@ class LanceCommitterRetryBehaviorTest {
         }
 
         @Override
-        protected boolean datasetExists(String path) {
-            return datasetExists;
+        protected Dataset openDataset(String path) {
+            return datasetExists ? org.mockito.Mockito.mock(Dataset.class) : null;
         }
 
         @Override
-        protected void executeTransaction(String path, Operation op) throws IOException {
-            executeTransaction(path, op, null);
-        }
-
-        @Override
-        protected void executeTransaction(
-                String path, Operation op, java.util.Map<String, String> properties)
+        protected void executeTransaction(String path, Operation op, long readVersion)
                 throws IOException {
             if (executeFailure != null) {
                 if (executeFailure instanceof RuntimeException) {

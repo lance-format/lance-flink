@@ -37,6 +37,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.lance.namespace.LanceNamespace;
 import org.lance.namespace.model.NamespaceExistsRequest;
+import org.lance.namespace.model.NamespaceExistsResponse;
 
 import java.io.ByteArrayInputStream;
 import java.util.Collections;
@@ -244,6 +245,8 @@ class LanceNamespaceCatalogSchemaTest {
         }
 
         @Override
-        public void namespaceExists(NamespaceExistsRequest request) {}
+        public NamespaceExistsResponse namespaceExists(NamespaceExistsRequest request) {
+            return new NamespaceExistsResponse();
+        }
     }
 }

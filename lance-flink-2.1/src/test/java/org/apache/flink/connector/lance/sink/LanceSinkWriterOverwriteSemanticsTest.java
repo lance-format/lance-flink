@@ -180,6 +180,8 @@ class LanceSinkWriterOverwriteSemanticsTest {
 
         assertThat(r0.signalFailedCalls.get()).isZero();
         assertThat(r1.signalFailedCalls.get()).isZero();
+        assertThat(r0.retryLaterCalls.get()).isZero();
+        assertThat(r1.retryLaterCalls.get()).isZero();
         // The three seeded rows are replaced by the job's three rows (2 + 1).
         assertThat(countRows(path.toString())).isEqualTo(3L);
     }
@@ -265,18 +267,13 @@ class LanceSinkWriterOverwriteSemanticsTest {
         }
 
         @Override
-        protected boolean datasetExists(String path) {
-            return true;
-        }
-
-        @Override
-        protected boolean latestVersionCommittedByThisJob(String path) throws IOException {
+        protected boolean latestVersionCommittedByThisJob(Dataset current) throws IOException {
             throw new IOException("simulated transient object-store failure");
         }
 
         @Override
         protected void executeTransaction(
-                String path, org.lance.operation.Operation op, java.util.Map<String, String> props)
+                String path, org.lance.operation.Operation op, long readVersion)
                 throws IOException {
             throw new AssertionError("Overwrite must not be executed when the tag cannot be read");
         }

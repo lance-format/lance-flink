@@ -22,6 +22,7 @@ import org.apache.flink.configuration.Configuration;
 import org.apache.flink.connector.lance.config.LanceOptions;
 import org.apache.flink.connector.lance.converter.LanceTypeConverter;
 import org.apache.flink.connector.lance.converter.RowDataConverter;
+import org.apache.flink.connector.lance.util.LanceOpener;
 import org.apache.flink.runtime.state.FunctionInitializationContext;
 import org.apache.flink.runtime.state.FunctionSnapshotContext;
 import org.apache.flink.streaming.api.checkpoint.CheckpointedFunction;
@@ -161,17 +162,16 @@ public class LanceSink extends RichSinkFunction<RowData> implements Checkpointed
             
             String datasetPath = options.getPath();
 
-            // A peer subtask may have created the dataset since this sink opened (multi-subtask
-            // first write). Re-check existence BEFORE Fragment.write below, which itself creates
-            // the dataset data directory and would otherwise make Files.exists unreliable.
-            if (!datasetExists && Files.exists(Paths.get(datasetPath))) {
+            // A peer may have created the table since open(). Resolve its format before
+            // Fragment.write creates the data directory.
+            if (dataset == null && options.getWriteMode() == LanceOptions.WriteMode.APPEND) {
+                dataset = LanceOpener.openForWrite(datasetPath, allocator);
+                datasetExists = dataset != null;
+            } else if (!datasetExists && Files.exists(Paths.get(datasetPath))) {
                 datasetExists = true;
             }
 
-            // Build write parameters
-            WriteParams writeParams = new WriteParams.Builder()
-                    .withMaxRowsPerFile(options.getWriteMaxRowsPerFile())
-                    .build();
+            WriteParams writeParams = LanceOpener.fragmentWriteParams(dataset, options);
             
             // Create Fragment
             List<FragmentMetadata> fragments = Fragment.write()
@@ -206,7 +206,9 @@ public class LanceSink extends RichSinkFunction<RowData> implements Checkpointed
                     // Append mode
                     Append operation = Append.builder().fragments(fragments).build();
                     final CommitBuilder builder = new CommitBuilder(datasetPath, allocator);
-                    try (Transaction txn = new Transaction.Builder().operation(operation).build()) {
+                    try (Dataset previous = dataset;
+                            Transaction txn = new Transaction.Builder()
+                                    .readVersion(previous.version()).operation(operation).build()) {
                         dataset = builder.execute(txn);
                     }
                 }

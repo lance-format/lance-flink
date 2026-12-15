@@ -19,7 +19,7 @@
   </a>
   <img src="https://img.shields.io/badge/release-0.2.0-blue.svg" alt="Release"/>
   <img src="https://img.shields.io/badge/flink-1.20%20%7C%202.1-orange.svg" alt="Flink Version"/>
-  <img src="https://img.shields.io/badge/lance-7.0.0-purple.svg" alt="Lance Version"/>
+  <img src="https://img.shields.io/badge/lance-15.0.0-purple.svg" alt="Lance Version"/>
   <img src="https://img.shields.io/badge/java-11%20%7C%2017-red.svg" alt="Java Version"/>
 </p>
 
@@ -61,7 +61,7 @@
 | **2.1.x**     | JDK 17 / 21 | `lance-flink-2.1` |
 
 - Maven 3.6+
-- Lance 7.0.0 Java SDK
+- Lance 15.0.0 Java SDK
 
 > **Note**: Flink 2.x reworked the Source/Sink APIs (FLIP-27 Source V2 + Sink V2 +
 > `SupportsCommitter`). This connector shares most of its sources between 1.20 and 2.1 and isolates
