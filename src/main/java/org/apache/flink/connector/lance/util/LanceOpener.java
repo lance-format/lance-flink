@@ -22,8 +22,10 @@ import org.apache.flink.connector.lance.config.LanceOptions;
 
 import org.apache.arrow.memory.BufferAllocator;
 import org.lance.Dataset;
+import org.lance.DatasetNotFoundException;
 import org.lance.ReadOptions;
 import org.lance.Version;
+import org.lance.WriteParams;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -55,6 +57,25 @@ public final class LanceOpener {
     private static final Logger LOG = LoggerFactory.getLogger(LanceOpener.class);
 
     private LanceOpener() {}
+
+    /** Open the latest snapshot for writing, or return null if no dataset has been published. */
+    public static Dataset openForWrite(String path, BufferAllocator allocator) {
+        try {
+            return Dataset.open().uri(path).allocator(allocator).build();
+        } catch (DatasetNotFoundException e) {
+            return null;
+        }
+    }
+
+    /** Fragment.write uses the SDK default even on append, which can mix file versions. */
+    public static WriteParams fragmentWriteParams(Dataset current, LanceOptions options) {
+        WriteParams.Builder builder = new WriteParams.Builder()
+                .withMaxRowsPerFile(options.getWriteMaxRowsPerFile());
+        if (current != null) {
+            builder.withDataStorageVersion(current.getLanceFileFormatVersion());
+        }
+        return builder.build();
+    }
 
     /** Open a dataset honoring the time-travel options declared in {@code options}. */
     public static Dataset open(String datasetPath, BufferAllocator allocator, LanceOptions options) {

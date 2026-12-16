@@ -18,6 +18,7 @@
 
 package org.apache.flink.connector.lance.table;
 
+import org.apache.flink.configuration.CoreOptions;
 import org.apache.flink.connector.lance.config.LanceOptions;
 import org.apache.flink.table.api.DataTypes;
 import org.apache.flink.table.api.EnvironmentSettings;
@@ -30,10 +31,20 @@ import org.apache.flink.table.types.logical.FloatType;
 import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.table.types.logical.VarCharType;
 
+import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.BigIntVector;
+import org.apache.arrow.vector.VectorSchemaRoot;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.lance.CommitBuilder;
+import org.lance.Dataset;
+import org.lance.Fragment;
+import org.lance.FragmentMetadata;
+import org.lance.Transaction;
+import org.lance.WriteParams;
+import org.lance.operation.Overwrite;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -42,6 +53,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -197,6 +209,49 @@ class LanceSqlITCase {
         assertThat(sink.getOptions()).isEqualTo(options);
         assertThat(sink.getPhysicalDataType()).isEqualTo(dataType);
         assertThat(sink.asSummaryString()).isEqualTo("Lance Table Sink");
+    }
+
+    @Test
+    @DisplayName("SQL append preserves the existing Lance 2.1 file format")
+    void appendPreservesExistingFileFormat() throws Exception {
+        try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+                VectorSchemaRoot root = VectorSchemaRoot.of(new BigIntVector("id", allocator))) {
+            root.allocateNew();
+            ((BigIntVector) root.getVector("id")).set(0, 1L);
+            root.setRowCount(1);
+            List<FragmentMetadata> fragments = Fragment.write()
+                    .datasetUri(datasetPath)
+                    .allocator(allocator)
+                    .data(root)
+                    .writeParams(new WriteParams.Builder().withDataStorageVersion("2.1").build())
+                    .execute();
+            Overwrite create = Overwrite.builder()
+                    .schema(root.getSchema()).fragments(fragments).build();
+            try (Transaction txn = new Transaction.Builder().operation(create).build();
+                    Dataset dataset = new CommitBuilder(datasetPath, allocator).execute(txn)) {
+                assertThat(dataset.getLanceFileFormatVersion()).isEqualTo("2.1");
+            }
+        }
+
+        TableEnvironment env = TableEnvironment.create(EnvironmentSettings.inBatchMode());
+        env.getConfig().getConfiguration().set(CoreOptions.DEFAULT_PARALLELISM, 1);
+        env.executeSql("CREATE TABLE t (id BIGINT) WITH ('connector' = 'lance', 'path' = '"
+                + datasetPath + "')");
+        env.executeSql("INSERT INTO t VALUES (2)").await(60, TimeUnit.SECONDS);
+
+        try (Dataset dataset = Dataset.open().uri(datasetPath).build()) {
+            assertThat(dataset.countRows()).isEqualTo(2L);
+            assertThat(dataset.countRows("id = 1")).isEqualTo(1L);
+            assertThat(dataset.countRows("id = 2")).isEqualTo(1L);
+            assertThat(dataset.getLanceFileFormatVersion()).isEqualTo("2.1");
+            assertThat(dataset.getFragments())
+                    .flatExtracting(fragment -> fragment.metadata().getFiles())
+                    .hasSize(2)
+                    .allSatisfy(file -> {
+                        assertThat(file.getFileMajorVersion()).isEqualTo(2);
+                        assertThat(file.getFileMinorVersion()).isEqualTo(1);
+                    });
+        }
     }
 
     @Test

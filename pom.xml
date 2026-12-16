@@ -31,10 +31,10 @@
         <lance-flink.version>0.2.0</lance-flink.version>
 
         <!-- Lance dependency version -->
-        <lance.version>7.0.0</lance.version>
+        <lance.version>15.0.0</lance.version>
 
-        <!-- Lance Namespace dependency version (kept in sync with the lance-spark main branch) -->
-        <lance-namespace.version>0.7.5</lance-namespace.version>
+        <!-- Match the Namespace API used by lance-core. -->
+        <lance-namespace.version>0.12.0</lance-namespace.version>
 
         <!-- Arrow version (overridable per version module) -->
         <arrow.version>18.3.0</arrow.version>

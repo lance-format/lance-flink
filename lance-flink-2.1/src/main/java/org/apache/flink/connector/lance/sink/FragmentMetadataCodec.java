@@ -46,11 +46,8 @@ import java.util.Optional;
  *       escape hatch.
  * </ol>
  *
- * <p>This class encodes every field (including nullable and {@link Optional} fields) one by one into
- * a stable binary layout, independent of the class's {@code serialVersionUID}. The layout is
- * aligned with Lance 7.0.0's getter/constructor signatures; if a future Lance upgrade changes a
- * field, this code fails to compile in an explicit, trackable way (rather than silently throwing
- * {@code InvalidClassException} at runtime).
+ * <p>The v3 layout keeps the fields written with lance-core 7.0.0. Adding fields from
+ * newer SDKs requires a new committable version and a reader for this layout.
  *
  * <p>Encoding layout (the fragment section of a v3 committable):
  * <pre>

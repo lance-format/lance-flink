@@ -36,6 +36,7 @@ import org.junit.jupiter.api.Test;
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.ObjectOutputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -152,6 +153,26 @@ class LanceCommittableSerializerTest {
     @DisplayName("getVersion is stable positive")
     void getVersionReturnsPositive() {
         assertThat(serializer.getVersion()).isGreaterThan(0);
+    }
+
+    @Test
+    void restoresV3AppendFromLanceFlink020() throws IOException {
+        // Serialized from LanceSinkWriter.prepareCommit() on v0.2.0 with lance-core 7.0.0.
+        LanceCommittable restored;
+        try (InputStream fixture =
+                getClass().getResourceAsStream("/lance-flink-0.2.0-committable-v3.bin")) {
+            assertThat(fixture).isNotNull();
+            restored = serializer.deserialize(3, fixture.readAllBytes());
+        }
+        assertThat(restored.getDatasetPath()).isEqualTo("legacy.lance");
+        assertThat(restored.getWriteMode()).isEqualTo(LanceOptions.WriteMode.APPEND);
+        assertThat(restored.getArrowSchema().findField("id").getType())
+                .isEqualTo(new ArrowType.Int(64, true));
+        DataFile file = new DataFile(
+                "00101000000111110101001022ef084bd6855cfffa8597dbf0.lance",
+                new int[] {0}, new int[] {0}, 2, 1, 339L, null);
+        assertThat(restored.getFragments())
+                .containsExactly(new FragmentMetadata(0, Collections.singletonList(file), 1L, null, null));
     }
 
     // ------------------------------------------------------------------------

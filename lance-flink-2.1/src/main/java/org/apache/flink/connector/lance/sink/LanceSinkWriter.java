@@ -22,6 +22,7 @@ import org.apache.flink.api.connector.sink2.CommittingSinkWriter;
 import org.apache.flink.connector.lance.config.LanceOptions;
 import org.apache.flink.connector.lance.converter.LanceTypeConverter;
 import org.apache.flink.connector.lance.converter.RowDataConverter;
+import org.apache.flink.connector.lance.util.LanceOpener;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.types.logical.LogicalType;
 import org.apache.flink.table.types.logical.LogicalTypeRoot;
@@ -31,6 +32,7 @@ import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.types.pojo.Schema;
+import org.lance.Dataset;
 import org.lance.Fragment;
 import org.lance.FragmentMetadata;
 import org.lance.WriteParams;
@@ -82,6 +84,7 @@ public class LanceSinkWriter implements CommittingSinkWriter<RowData, LanceCommi
 
     /** Fragments flushed and pending commit within the current checkpoint window. */
     private final List<FragmentMetadata> pendingFragments = new ArrayList<>();
+    private WriteParams writeParams;
 
     /** Row-level in-memory buffer: materialized only on flush/prepareCommit or memory-cap. */
     private final List<RowData> rowBuffer;
@@ -158,6 +161,7 @@ public class LanceSinkWriter implements CommittingSinkWriter<RowData, LanceCommi
                         options.getWriteMode(),
                         new ArrayList<>(pendingFragments));
         pendingFragments.clear();
+        writeParams = null;
 
         LOG.debug("LanceSinkWriter[{}] prepareCommit -> {}", subtaskId, committable);
         return Collections.singletonList(committable);
@@ -174,10 +178,12 @@ public class LanceSinkWriter implements CommittingSinkWriter<RowData, LanceCommi
         try (VectorSchemaRoot root = VectorSchemaRoot.create(arrowSchema, allocator)) {
             converter.toVectorSchemaRoot(rowBuffer, root);
 
-            WriteParams writeParams =
-                    new WriteParams.Builder()
-                            .withMaxRowsPerFile(options.getWriteMaxRowsPerFile())
-                            .build();
+            // Resolve once per checkpoint, including any early memory-cap flushes.
+            if (writeParams == null) {
+                try (Dataset current = LanceOpener.openForWrite(options.getPath(), allocator)) {
+                    writeParams = LanceOpener.fragmentWriteParams(current, options);
+                }
+            }
 
             List<FragmentMetadata> fragments =
                     Fragment.write()
